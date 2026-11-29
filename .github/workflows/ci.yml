@@ -35,6 +35,15 @@
 #   * .github/workflows/ or .github/actions/              -> everything;
 #   * anything else (the app, packages, tools, configs)   -> everything.
 # Skipped jobs count as passed for ci-ok, so a docs-only pull request is green in about two minutes.
+#
+# Files already tested (push to main only): when a pull request was up to date with main, the push
+# that follows its merge has exactly the files the pull request was tested on, and the unit, build
+# and end-to-end jobs would repeat a run that just passed. `changes` asks GitHub, through Ichnos
+# (github.com/mmornati/ichnos), whether this commit is the merge of a pull request whose last
+# commit has the same git tree and on which those jobs succeeded (skipped does not count). If so
+# they are not repeated. Nothing is stored: the answer is GitHub's own record of the runs, and any
+# doubt or error means everything runs. static, image and self-host always run on main
+# (publish.yml rebuilds from the layers `image` caches). A release tag always runs everything.
 # tools/check_release_posture.mjs fails if a step of `pnpm verify` is not a run line here.
 #
 # Toolchain: Node 24 and pnpm 11.14.0 (.github/actions/setup). Keep in sync with infra/Dockerfile,
@@ -69,6 +78,10 @@ jobs:
     name: What changed
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # the jobs of the pull request's run
+      pull-requests: read # which pull request this commit merged
     outputs:
       app: ${{ steps.filter.outputs.app }}
       image: ${{ steps.filter.outputs.image }}
@@ -80,12 +93,30 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      # Read-only: asks the GitHub API about the pull request this commit merged.
+      - name: Did the pull request pass the tests on these exact files
+        id: ichnos
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: mmornati/ichnos@fe66df97b2d888089b74c23e9c4cfb41bcf5ec80 # main
+        with:
+          passed-in-pull-request: |
+            Unit tests
+            Unit tests (TZ=Europe/Paris)
+            Release build + bundle scans
+            End-to-end
+
       - name: Classify the changed paths
         id: filter
         env:
           EVENT: ${{ github.event_name }}
+          SEEN: ${{ steps.ichnos.outputs.seen }}
         run: |
           set -euo pipefail
+          if [ "$SEEN" = true ]; then
+            printf 'app=false\nimage=true\nunit=false\n' >> "$GITHUB_OUTPUT"
+            echo "The pull request passed unit, unit-dst, build and e2e on these exact files: not repeated." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ "$EVENT" != pull_request ]; then
             printf 'app=true\nimage=true\nunit=true\n' >> "$GITHUB_OUTPUT"
             echo "Not a pull request: everything runs." >> "$GITHUB_STEP_SUMMARY"
